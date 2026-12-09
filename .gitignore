@@ -8,5 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
-data
+data/*
+!data/rdn_custom.csv
 diagrams

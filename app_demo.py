@@ -229,7 +229,7 @@ with mode_tab1:
     col_cfg1, col_cfg2, col_cfg3, col_cfg4 = st.columns(4)
     with col_cfg1:
         sim_hours = st.slider("Тривалість симуляції (год)", 24, 96, 48, step=12)
-        live_horizon = st.selectbox("Горизонт MPC N (год)", [6, 12, 24], index=2)
+        live_horizon = st.selectbox("Горизонт MPC N (год)", [6, 12, 24], index=0)
     with col_cfg2:
         shock_delta_c = st.slider("Відхилення реальної погоди від прогнозу (°C)", -10.0, 6.0, -5.0, step=0.5)
         weather_noise = st.slider("Випадковий шум погоди σ (°C)", 0.0, 2.5, 0.8, step=0.1)
@@ -296,7 +296,7 @@ with mode_tab1:
 # TAB 2: 30-DAY EXPERIMENT RESULTS & PAYBACK (ORIGINAL VIEW)
 # =====================================================================
 with mode_tab2:
-    strategies = {"Hybrid (RC + XGBoost)": mpc_hyb_df}
+    strategies = {"Hybrid (RC + online ML)": mpc_hyb_df}
     if mpc_rc_df is not None:
         strategies["1R1C Model"] = mpc_rc_df
 

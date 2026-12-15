@@ -220,3 +220,123 @@ class HybridResidualCorrector:
     def predict_residuals(self, df_slice: pd.DataFrame) -> np.ndarray:
         x = df_slice[self.RESIDUAL_COLS].to_numpy(dtype=float)
         return np.clip(np.asarray(self.model.predict(x), dtype=float), -0.6, 0.6)
+
+
+class OnlineResidualCorrector:
+    """
+    Strictly causal online residual corrector for the hybrid MPC (closed-loop learning).
+
+    The 1R1C residual r = T_meas - T_1R1C is learned from the controller's OWN operating data:
+    - hours 0..warmup_h-1: cold start, no correction (pure 1R1C MPC) while telemetry is collected;
+    - from warmup_h, every retrain_every_h hours the model is refitted ONLY on past steps [0..k-1].
+    Features: exogenous weather/time inputs plus thermal-memory lags (indoor temperature,
+    HVAC heat history, exponentially smoothed residual). All lags are known at time k, so the
+    correction does not depend on the decision variables and the MPC problem stays linear.
+    Hyperparameters are fixed a priori and shared by all experiments and validation periods.
+    """
+
+    FEATURE_NAMES = [
+        "t_out_c", "solar_wm2", "q_int_kw", "sin_hour", "cos_hour", "is_work_int",
+        "t_in_now_c", "t_in_mean_6h_c", "q_hvac_lag1_kw", "q_hvac_mean_6h_kw", "q_hvac_mean_12h_kw", "resid_ema_c",
+    ]
+
+    def __init__(
+        self,
+        rc_params,
+        learner: str = "ridge",
+        warmup_h: int = 72,
+        retrain_every_h: int = 24,
+        ema_alpha: float = 0.35,
+        horizon_decay: float = 0.75,
+        clip_c: float = 0.6,
+    ) -> None:
+        self.rc = rc_params
+        self.learner = learner
+        self.warmup_h = int(warmup_h)
+        self.retrain_every_h = int(retrain_every_h)
+        self.ema_alpha = float(ema_alpha)
+        self.horizon_decay = float(horizon_decay)
+        self.clip_c = float(clip_c)
+        self.reset(20.0)
+
+    def _new_model(self):
+        if self.learner == "xgb" and HAS_XGB:
+            return XGBRegressor(
+                n_estimators=80,
+                max_depth=3,
+                learning_rate=0.05,
+                subsample=0.85,
+                reg_lambda=5.0,
+                random_state=42,
+                n_jobs=1,
+            )
+        return _NumpyRidgeFallback(alpha=5.0)
+
+    def reset(self, t_init_c: float) -> None:
+        self.k = 0
+        self.t_hist = [float(t_init_c)] * 12
+        self.q_hist = [0.0] * 12
+        self.resid_ema = 0.0
+        self.train_x: list[list[float]] = []
+        self.train_y: list[float] = []
+        self.model = None
+        self.n_refits = 0
+        self._ctx: dict | None = None
+
+    def predict_horizon(
+        self,
+        t_now_c: float,
+        t_out: np.ndarray,
+        solar: np.ndarray,
+        q_int: np.ndarray,
+        sin_h: np.ndarray,
+        cos_h: np.ndarray,
+        work_i: np.ndarray,
+    ) -> np.ndarray | None:
+        """Residual correction for the current horizon (None during the cold start)."""
+        if self.k >= self.warmup_h and (self.k - self.warmup_h) % self.retrain_every_h == 0 and self.train_x:
+            self.model = self._new_model()
+            self.model.fit(np.asarray(self.train_x, dtype=float), np.asarray(self.train_y, dtype=float))
+            self.n_refits += 1
+
+        lags = [
+            float(t_now_c),
+            float(np.mean(self.t_hist[-6:])),
+            float(self.q_hist[-1]),
+            float(np.mean(self.q_hist[-6:])),
+            float(np.mean(self.q_hist[-12:])),
+        ]
+        self._ctx = {
+            "t_now": float(t_now_c),
+            "t_out": float(t_out[0]),
+            "q_int": float(q_int[0]),
+            "row": [float(t_out[0]), float(solar[0]), float(q_int[0]), float(sin_h[0]), float(cos_h[0]), float(work_i[0])]
+            + lags
+            + [self.resid_ema],
+        }
+        if self.model is None:
+            return None
+
+        n = len(t_out)
+        x_hor = np.column_stack(
+            [t_out, solar, q_int, sin_h, cos_h, work_i]
+            + [np.full(n, v) for v in lags]
+            + [self.resid_ema * (self.horizon_decay ** np.arange(n))]
+        )
+        return np.clip(np.asarray(self.model.predict(x_hor), dtype=float), -self.clip_c, self.clip_c)
+
+    def update(self, q_hvac_kw: float, t_meas_next_c: float) -> float:
+        """Store the observed outcome of the step just applied; returns the 1R1C residual."""
+        if self._ctx is None:
+            raise RuntimeError("Call predict_horizon() before update().")
+        c = self._ctx
+        t_rc = self.rc.a * c["t_now"] + self.rc.b * float(q_hvac_kw) + self.rc.d * c["t_out"] + self.rc.e * c["q_int"]
+        resid = float(t_meas_next_c) - t_rc
+        self.train_x.append(c["row"])
+        self.train_y.append(resid)
+        self.resid_ema = self.ema_alpha * resid + (1.0 - self.ema_alpha) * self.resid_ema
+        self.t_hist.append(float(t_meas_next_c))
+        self.q_hist.append(float(q_hvac_kw))
+        self.k += 1
+        self._ctx = None
+        return resid

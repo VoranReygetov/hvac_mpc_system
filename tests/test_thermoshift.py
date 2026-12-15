@@ -1,10 +1,3 @@
-"""
-Модульні тести прототипу інтелектуальної системи керування енергоспоживанням
-будівель ThermoShift MPC (сумісні з unittest та pytest).
-
-Демонструють застосування усіх п'яти типів тестових дублерів (test doubles):
-Dummy, Fake, Stub, Spy та Mock.
-"""
 
 from __future__ import annotations
 
@@ -26,6 +19,7 @@ from src.data_loader import build_rdn_prices, fetch_kyiv_weather, prepare_datase
 from src.forecasters import RC1R1CForecaster, RCModelParams
 from src.ml_forecasters import (
     HybridResidualCorrector,
+    OnlineResidualCorrector,
     MLTemperatureForecaster,
     add_ml_features,
     split_chronological,
@@ -338,6 +332,21 @@ class TestMPCOptimizerAndTestDoubles(unittest.TestCase):
         self.assertGreaterEqual(p_cmd, 0.0)
         self.assertLessEqual(p_cmd, 12.0)
 
+    def test_online_corrector_is_causal_and_bounded(self):
+        rc = RCModelParams(a=0.9154, b=0.1773, d=0.0846, e=0.0174, r_eq_kw=2.096, c_eq_kwh=5.64)
+        oc = OnlineResidualCorrector(rc, learner="ridge", warmup_h=4, retrain_every_h=2)
+        oc.reset(20.0)
+        n = 3
+        args = (np.full(n, -3.0), np.zeros(n), np.full(n, 2.0), np.zeros(n), np.ones(n), np.ones(n))
+        for k in range(4):  # cold start: no correction, only telemetry is collected
+            self.assertIsNone(oc.predict_horizon(20.0, *args))
+            oc.update(q_hvac_kw=10.0, t_meas_next_c=20.3)
+        self.assertEqual(len(oc.train_x), 4)
+        res = oc.predict_horizon(20.0, *args)  # first refit uses only the 4 past steps
+        self.assertEqual(oc.n_refits, 1)
+        self.assertEqual(len(res), n)
+        self.assertTrue(np.all(np.abs(res) <= oc.clip_c))
+
     def test_control_step_with_dummy_fake_stub_spy_and_mock(self):
         dummy_ctx = DummyAuditContext(trace_id="test-001")
         fake_store = FakeTelemetryStore()
@@ -373,3 +382,4 @@ class TestMPCOptimizerAndTestDoubles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

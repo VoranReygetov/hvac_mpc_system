@@ -8,8 +8,8 @@ from src.building_sim import Building2R2C
 from src.baseline_ctrl import ThermostatController
 
 
-def run_baseline(use_api: bool = True) -> pd.DataFrame:
-    df = prepare_dataset(use_api=use_api)
+def simulate_thermostat(df: pd.DataFrame) -> pd.DataFrame:
+    """Closed-loop baseline: scheduled PI thermostat on the 2R2C building for a prepared dataset."""
     building = Building2R2C(t_in_init=20.0, t_wall_init=19.0, seed=42)
     controller = ThermostatController()
 
@@ -46,7 +46,11 @@ def run_baseline(use_api: bool = True) -> pd.DataFrame:
             }
         )
 
-    log_df = pd.DataFrame(records)
+    return pd.DataFrame(records)
+
+
+def run_baseline(use_api: bool = True) -> pd.DataFrame:
+    log_df = simulate_thermostat(prepare_dataset(use_api=use_api))
     log_path = DATA_DIR / "baseline_log.csv"
     log_df.to_csv(log_path, index=False)
     return log_df

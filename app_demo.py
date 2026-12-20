@@ -100,7 +100,7 @@ def step_live_simulation(
         rc_params=rc_params,
         horizon=horizon,
         p_el_max_kw=b_mpc.p.p_el_max_kw,
-        comfort_margin_c=0.30,
+        comfort_margin_c=0.35,
         backend=backend,
     )
 
@@ -228,16 +228,16 @@ with mode_tab1:
 
     col_cfg1, col_cfg2, col_cfg3, col_cfg4 = st.columns(4)
     with col_cfg1:
-        sim_hours = st.slider("Тривалість симуляції (год)", 24, 96, 48, step=12)
+        sim_hours = st.slider("Тривалість симуляції (год)", 24, 96, 96, step=12)
         live_horizon = st.selectbox("Горизонт MPC N (год)", [6, 12, 24], index=0)
     with col_cfg2:
-        shock_delta_c = st.slider("Відхилення реальної погоди від прогнозу (°C)", -10.0, 6.0, -5.0, step=0.5)
+        shock_delta_c = st.slider("Відхилення реальної погоди від прогнозу (°C)", -10.0, 6.0, -3.0, step=0.5)
         weather_noise = st.slider("Випадковий шум погоди σ (°C)", 0.0, 2.5, 0.8, step=0.1)
     with col_cfg3:
         shock_start = st.slider("Година початку збурення", 4, 36, 12)
         shock_dur = st.slider("Тривалість збурення (год)", 4, 36, 14)
     with col_cfg4:
-        price_mult = st.slider("Множник ціни РДН під час шоку", 1.0, 2.0, 1.2, step=0.1)
+        price_mult = st.slider("Множник ціни РДН під час шоку", 1.0, 2.0, 1.0, step=0.1)
         frame_delay = st.slider("Затримка кадру (с/год)", 0.0, 0.35, 0.08, step=0.02)
 
     run_live = st.button("▶ Запустити симуляцію в реальному часі", type="primary")
@@ -290,6 +290,12 @@ with mode_tab1:
                 f"Симуляцію завершено ({sim_hours} год): підсумкова економія MPC склала "
                 f"{last_df.iloc[-1]['cum_saving_uah']:+.2f} грн ({last_df.iloc[-1]['cum_saving_pct']:+.2f} %) "
                 f"попри відхилення реальної погоди на {shock_delta_c:+.1f} °C."
+            )
+            st.download_button(
+                "⬇ Завантажити результати прогону (CSV)",
+                data=last_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"live_run_{sim_hours}h_N{live_horizon}.csv",
+                mime="text/csv",
             )
 
 # =====================================================================

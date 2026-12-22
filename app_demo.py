@@ -9,6 +9,7 @@ from src.baseline_ctrl import ThermostatController
 from src.building_sim import Building2R2C
 from src.forecasters import RC1R1CForecaster, RCModelParams
 from src.mpc_optimizer import MPCController
+from src.ml_forecasters import OnlineResidualCorrector
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 TABLES_DIR = DATA_DIR / "exp_tables"
@@ -75,23 +76,37 @@ def step_live_simulation(
     weather_noise_std: float,
     price_spike_mult: float,
     backend: str = "scipy",
+    use_online: bool = False,
+    pre_roll_h: int = 96,
 ):
-    """Generator yielding cumulative state after each hourly step of real-time MPC vs Thermostat."""
-    win = base_df.iloc[start_idx : start_idx + sim_hours + horizon].reset_index(drop=True)
+    """Generator yielding cumulative state after each hourly step of real-time MPC vs Thermostat.
+
+    With use_online=True the hybrid MPC uses the OnlineResidualCorrector. Before the shown
+    period both buildings run for up to pre_roll_h hours on real data (not shown, not counted),
+    so the corrector passes its 72 h cold start and is already trained at hour 0 of the demo.
+    """
+    pre = min(pre_roll_h, start_idx) if use_online else 0
+    win = base_df.iloc[start_idx - pre : start_idx + sim_hours + horizon].reset_index(drop=True)
     t_out_fc = win["t_out_c"].to_numpy(dtype=float)
-    t_out_actual = build_shocked_weather(
-        t_out_fc, shock_delta_c, shock_start_h, shock_duration_h, weather_noise_std
+    # Збурення й шум застосовуються лише до показаного періоду (після попереднього прогону)
+    t_out_actual = t_out_fc.copy()
+    t_out_actual[pre:] = build_shocked_weather(
+        t_out_fc[pre:], shock_delta_c, shock_start_h, shock_duration_h, weather_noise_std
     )
     prices = win["price_final_uah_kwh"].to_numpy(dtype=float).copy()
     if price_spike_mult != 1.0:
-        end_h = min(len(prices), shock_start_h + shock_duration_h)
-        prices[shock_start_h:end_h] *= price_spike_mult
+        end_h = min(len(prices), pre + shock_start_h + shock_duration_h)
+        prices[pre + shock_start_h:end_h] *= price_spike_mult
+    hours = pd.to_datetime(win["timestamp"]).dt.hour.to_numpy(dtype=float)
+    sin_h = np.sin(2.0 * np.pi * hours / 24.0)
+    cos_h = np.cos(2.0 * np.pi * hours / 24.0)
 
     q_int = win["q_int_kw"].to_numpy(dtype=float)
     solar = win["solar_wm2"].to_numpy(dtype=float)
     t_min = win["t_min_c"].to_numpy(dtype=float)
     t_max = win["t_max_c"].to_numpy(dtype=float)
     is_work = win["is_work_hour"].to_numpy(dtype=bool)
+    work_i = is_work.astype(float)
 
     b_mpc = Building2R2C(t_in_init=20.0, t_wall_init=19.2, seed=42)
     b_rbc = Building2R2C(t_in_init=20.0, t_wall_init=19.2, seed=42)
@@ -103,15 +118,27 @@ def step_live_simulation(
         comfort_margin_c=0.35,
         backend=backend,
     )
+    corrector = None
+    if use_online:
+        corrector = OnlineResidualCorrector(rc_params, learner="ridge")
+        corrector.reset(b_mpc.t_in)
 
     history = []
     cum_cost_rbc = 0.0
     cum_cost_mpc = 0.0
 
-    for k in range(sim_hours):
+    for k in range(pre + sim_hours):
         # MPC sees the *forecast* weather (with bias/error) and *actual* measured indoor temp!
         end = k + horizon
         cop_fc = np.array([b_mpc.effective_cop(t) for t in t_out_fc[k:end]])
+
+        # ML-поправка r(k) на горизонт; None під час холодного старту коректора
+        r_hor = None
+        if corrector is not None:
+            r_hor = corrector.predict_horizon(
+                b_mpc.t_in, t_out_fc[k:end], solar[k:end], q_int[k:end],
+                sin_h[k:end], cos_h[k:end], work_i[k:end],
+            )
 
         p_mpc, solve_ms, fb_used = mpc.compute_action(
             t_init=b_mpc.t_in,
@@ -122,12 +149,22 @@ def step_live_simulation(
             t_min=t_min[k:end],
             t_max=t_max[k:end],
             is_work_hour_now=bool(is_work[k]),
+            residual_bias=r_hor,
         )
         p_rbc = rbc.compute_power_kw(b_rbc.t_in, bool(is_work[k]))
 
         # Both plants evolve under the *actual* (shocked) outdoor weather!
         st_mpc = b_mpc.step(p_mpc, float(t_out_actual[k]), float(solar[k]), bool(is_work[k]))
         st_rbc = b_rbc.step(p_rbc, float(t_out_actual[k]), float(solar[k]), bool(is_work[k]))
+
+        if corrector is not None:
+            q_hvac = st_mpc.get("q_hvac_kw", st_mpc["p_el_kw"] * b_mpc.effective_cop(float(t_out_actual[k])))
+            t_meas = st_mpc.get("t_in_meas_c", st_mpc["t_in_true_c"])
+            corrector.update(float(q_hvac), float(t_meas))
+
+        if k < pre:
+            continue  # попередній прогін: не показуємо і не рахуємо
+        i = k - pre
 
         c_mpc = st_mpc["p_el_kw"] * prices[k]
         c_rbc = st_rbc["p_el_kw"] * prices[k]
@@ -139,7 +176,8 @@ def step_live_simulation(
         viol_mpc = (st_mpc["t_in_true_c"] < t_min[k] - 0.1) or (st_mpc["t_in_true_c"] > t_max[k] + 0.1)
         history.append(
             {
-                "hour": k,
+                "hour": i,
+                "ml_active": r_hor is not None,
                 "t_out_fc": t_out_fc[k],
                 "t_out_actual": t_out_actual[k],
                 "price": prices[k],
@@ -180,7 +218,8 @@ def render_live_figure(df: pd.DataFrame, total_hours: int):
 
     # 2. Indoor Temperature
     axes[1].plot(h, df["t_in_rbc"], color="#64748B", linestyle="--", linewidth=1.5, label="Thermostat")
-    axes[1].plot(h, df["t_in_mpc"], color="#1D4ED8", linewidth=2.1, label="Receding-Horizon MPC")
+    mpc_label = "Hybrid MPC (RC + online ML)" if bool(df["ml_active"].any()) else "Receding-Horizon MPC"
+    axes[1].plot(h, df["t_in_mpc"], color="#1D4ED8", linewidth=2.1, label=mpc_label)
     axes[1].fill_between(h, df["t_min"], df["t_max"], step="post", color="#10B981", alpha=0.12, label="Comfort band")
     axes[1].set_ylabel("Indoor T (°C)")
     axes[1].legend(loc="upper right", fontsize=8.5, ncol=3)
@@ -226,19 +265,57 @@ with mode_tab1:
         "від будівлі, яка перебуває під впливом збуреної реальної погоди."
     )
 
-    col_cfg1, col_cfg2, col_cfg3, col_cfg4 = st.columns(4)
+    col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
     with col_cfg1:
-        sim_hours = st.slider("Тривалість симуляції (год)", 24, 96, 96, step=12)
+        ts_all = pd.to_datetime(base_df["timestamp"])
+        if getattr(ts_all.dt, "tz", None) is not None:
+            ts_all = ts_all.dt.tz_localize(None)
+        default_idx = 96
+        default_start = ts_all.iloc[default_idx].date()
+        default_end = default_start + pd.Timedelta(days=3).to_pytimedelta()
+        date_sel = st.date_input(
+            "Період симуляції (з — по)",
+            value=(default_start, default_end),
+            min_value=ts_all.iloc[0].date(),
+            max_value=ts_all.iloc[-1].date(),
+        )
         live_horizon = st.selectbox("Горизонт MPC N (год)", [6, 12, 24], index=0)
+        use_online = st.checkbox("Онлайн-корекція (гібрид RC + ML)", value=True)
+
+    # Перетворюємо вибраний період на індекс початку і кількість годин
+    if isinstance(date_sel, (tuple, list)):
+        d_from = date_sel[0]
+        d_to = date_sel[1] if len(date_sel) > 1 else date_sel[0]
+    else:
+        d_from = d_to = date_sel
+    if d_from == default_start:
+        start_idx = default_idx
+    else:
+        start_idx = int(ts_all.searchsorted(pd.Timestamp(d_from)))
+    sim_hours = ((d_to - d_from).days + 1) * 24
+    available = len(base_df) - start_idx - live_horizon
+    if sim_hours > available:
+        sim_hours = max(available, 1)
+        st.warning(f"Для вибраного періоду доступно лише {sim_hours} год даних (з урахуванням горизонту прогнозу).")
+    with col_cfg1:
+        st.caption(f"Тривалість: {sim_hours} год ({sim_hours / 24:.0f} доби)")
     with col_cfg2:
-        shock_delta_c = st.slider("Відхилення реальної погоди від прогнозу (°C)", -10.0, 6.0, -3.0, step=0.5)
-        weather_noise = st.slider("Випадковий шум погоди σ (°C)", 0.0, 2.5, 0.8, step=0.1)
+        weather_noise = st.slider("Випадковий шум погоди σ (°C)", 0.0, 2.5, 1.2, step=0.1)
+        shock_delta_c = st.slider("Відхилення реальної погоди від прогнозу (°C)", -10.0, 6.0, 0.0, step=0.5)
     with col_cfg3:
-        shock_start = st.slider("Година початку збурення", 4, 36, 12)
-        shock_dur = st.slider("Тривалість збурення (год)", 4, 36, 14)
-    with col_cfg4:
-        price_mult = st.slider("Множник ціни РДН під час шоку", 1.0, 2.0, 1.0, step=0.1)
+        price_mult = st.slider("Множник ціни РДН під час збурення", 1.0, 2.0, 1.0, step=0.1)
         frame_delay = st.slider("Затримка кадру (с/год)", 0.0, 0.35, 0.08, step=0.02)
+
+    # Година початку й тривалість потрібні лише тоді, коли збурення задане
+    shock_active = shock_delta_c != 0.0 or price_mult != 1.0
+    if shock_active:
+        col_s1, col_s2 = st.columns(2)
+        with col_s1:
+            shock_start = st.slider("Година початку збурення", 4, 36, 12)
+        with col_s2:
+            shock_dur = st.slider("Тривалість збурення (год)", 4, 36, 14)
+    else:
+        shock_start, shock_dur = 0, 0
 
     run_live = st.button("▶ Запустити симуляцію в реальному часі", type="primary")
 
@@ -246,12 +323,15 @@ with mode_tab1:
     kpi_placeholder = st.empty()
     chart_placeholder = st.empty()
 
+    if run_live and use_online and start_idx < 72:
+        st.info("Перед вибраним періодом менше 72 год даних: коректор увімкнеться не з першої години.")
+
     if run_live:
         last_df = None
         for step_df in step_live_simulation(
             base_df=base_df,
             rc_params=rc_params,
-            start_idx=96,
+            start_idx=start_idx,
             sim_hours=sim_hours,
             horizon=live_horizon,
             shock_delta_c=shock_delta_c,
@@ -260,6 +340,7 @@ with mode_tab1:
             weather_noise_std=weather_noise,
             price_spike_mult=price_mult,
             backend="scipy",
+            use_online=use_online,
         ):
             last_df = step_df
             cur = step_df.iloc[-1]
@@ -276,6 +357,8 @@ with mode_tab1:
                 k3.metric("Економія (прогрес)", f"{cur['cum_saving_uah']:+,.2f} грн")
                 k4.metric("Порушень комфорту", f"{int(step_df['viol_mpc'].sum())} / {cur_h} год")
                 k5.metric("Час такту / Fallback", f"{cur['solve_ms']:.1f} мс", delta=f"FB: {int(step_df['fallback'].sum())}", delta_color="off")
+                if use_online:
+                    st.caption("ML-корекція: " + ("активна" if cur["ml_active"] else "холодний старт, ще збирає дані"))
 
             # Оновлюємо графік кожну годину (або кожні 2 години при швидкому прогоні)
             if frame_delay > 0 or cur_h % 2 == 0 or cur_h == sim_hours:
@@ -288,13 +371,13 @@ with mode_tab1:
         if last_df is not None:
             st.success(
                 f"Симуляцію завершено ({sim_hours} год): підсумкова економія MPC склала "
-                f"{last_df.iloc[-1]['cum_saving_uah']:+.2f} грн ({last_df.iloc[-1]['cum_saving_pct']:+.2f} %) "
-                f"попри відхилення реальної погоди на {shock_delta_c:+.1f} °C."
+                f"{last_df.iloc[-1]['cum_saving_uah']:+.2f} грн ({last_df.iloc[-1]['cum_saving_pct']:+.2f} %)"
+                + (f" попри відхилення реальної погоди на {shock_delta_c:+.1f} °C." if shock_delta_c != 0.0 else ".")
             )
             st.download_button(
                 "⬇ Завантажити результати прогону (CSV)",
                 data=last_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"live_run_{sim_hours}h_N{live_horizon}.csv",
+                file_name=f"live_run_{d_from:%Y%m%d}_{sim_hours}h_N{live_horizon}.csv",
                 mime="text/csv",
             )
 
